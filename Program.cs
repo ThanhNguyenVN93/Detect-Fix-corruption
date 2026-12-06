@@ -16,6 +16,13 @@ namespace fmrkbremove
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+
+            if (!Form1.IsWin11_24H2_OrNewer())
+            {
+                Form1.ShowUnsupportedOsError();
+                return;
+            }
+
             Application.Run(new Form1());
         }
     }

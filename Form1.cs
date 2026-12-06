@@ -2,6 +2,7 @@ using Microsoft.Win32;
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Text;
@@ -13,19 +14,35 @@ namespace fmrkbremove
 {
     public partial class Form1 : Form
     {
-        private static readonly Regex KbIdPattern = new Regex(@"^KB\d+$", RegexOptions.Compiled);
-        private static bool? _cachedIsWin11_24H2;
+        private static readonly Regex KbIdPattern = new Regex(@"\AKB[0-9]+\z", RegexOptions.Compiled);
+        private static readonly Lazy<bool> CachedIsWin11_24H2 = new Lazy<bool>(CheckIsWin11_24H2_OrNewer);
 
         public Form1()
         {
             InitializeComponent();
         }
 
-        private static bool IsWin11_24H2_OrNewer()
+        internal static bool IsWin11_24H2_OrNewer()
         {
-            if (_cachedIsWin11_24H2.HasValue)
-                return _cachedIsWin11_24H2.Value;
+            return CachedIsWin11_24H2.Value;
+        }
 
+        internal static void ShowUnsupportedOsError(IWin32Window owner = null)
+        {
+            const string message = "Current OS is not Windows 11 24H2 or newer!";
+            const string caption = "ERROR!";
+            if (owner != null)
+            {
+                MessageBox.Show(owner, message, caption, MessageBoxButtons.OK, MessageBoxIcon.Stop);
+            }
+            else
+            {
+                MessageBox.Show(message, caption, MessageBoxButtons.OK, MessageBoxIcon.Stop);
+            }
+        }
+
+        private static bool CheckIsWin11_24H2_OrNewer()
+        {
             try
             {
                 const string keyPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -34,21 +51,20 @@ namespace fmrkbremove
                 {
                     if (key != null)
                     {
-                        object currentBuildObj = key.GetValue("CurrentBuild");
-                        if (currentBuildObj != null && int.TryParse(currentBuildObj.ToString(), out int buildNumber))
+                        object currentBuildObj = key.GetValue("CurrentBuild") ?? key.GetValue("CurrentBuildNumber");
+                        if (currentBuildObj != null &&
+                            int.TryParse(currentBuildObj.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int buildNumber))
                         {
-                            _cachedIsWin11_24H2 = buildNumber >= 26100;
-                            return _cachedIsWin11_24H2.Value;
+                            return buildNumber >= 26100;
                         }
                     }
                 }
             }
-            catch
+            catch (Exception)
             {
                 // Return false safely if registry read fails
             }
 
-            _cachedIsWin11_24H2 = false;
             return false;
         }
 
@@ -61,12 +77,15 @@ namespace fmrkbremove
             if (!IsWin11_24H2_OrNewer())
             {
                 timer1.Stop();
-                MessageBox.Show(
-                    "Current OS is not Windows 11 24H2 or newer!",
-                    "ERROR!",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Stop);
-                Application.Exit();
+                ShowUnsupportedOsError(this);
+                if (IsHandleCreated)
+                {
+                    BeginInvoke(new Action(Close));
+                }
+                else
+                {
+                    Close();
+                }
                 return;
             }
 
@@ -81,7 +100,7 @@ namespace fmrkbremove
             string input = txtKbInput.Text.Trim();
             if (string.IsNullOrEmpty(input))
             {
-                MessageBox.Show("Please enter a KB identifier!", "Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Please enter a KB identifier!", "Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 txtKbInput.Focus();
                 return;
             }
@@ -90,7 +109,7 @@ namespace fmrkbremove
             string kbID = upper.StartsWith("KB", StringComparison.Ordinal) ? upper : "KB" + upper;
             if (!KbIdPattern.IsMatch(kbID))
             {
-                MessageBox.Show("Invalid KB identifier format (expected e.g. KB5062553).", "Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Invalid KB identifier format (expected e.g. KB5062553).", "Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 txtKbInput.Focus();
                 return;
             }
@@ -103,7 +122,7 @@ namespace fmrkbremove
             try
             {
                 bool isInstalled = await Task.Run(() => CheckKB(kbID));
-                if (IsDisposed)
+                if (IsDisposed || Disposing)
                     return;
 
                 if (isInstalled)
@@ -121,17 +140,17 @@ namespace fmrkbremove
             }
             catch (Exception ex)
             {
-                if (IsDisposed)
+                if (IsDisposed || Disposing)
                     return;
 
                 lblStatus.Text = "❌ Check failed.";
                 lblStatus.ForeColor = Color.Red;
                 btnFix.Enabled = false;
-                MessageBox.Show("WMI Error: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "WMI Error: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
             {
-                if (!IsDisposed)
+                if (!IsDisposed && !Disposing)
                 {
                     btnCheck.Enabled = true;
                 }
@@ -146,8 +165,9 @@ namespace fmrkbremove
 
             using (var searcher = new ManagementObjectSearcher(query))
             using (var results = searcher.Get())
+            using (var enumerator = results.GetEnumerator())
             {
-                return results.Count > 0;
+                return enumerator.MoveNext();
             }
         }
 
@@ -156,30 +176,47 @@ namespace fmrkbremove
             this.Text = "Win11 KB Checker - " + DateTime.Now.ToString("HH:mm:ss");
         }
 
-        private static string GetPowerShellPath()
+        private static string GetWindowsDirectory()
         {
             string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (string.IsNullOrWhiteSpace(windowsDir) || !Path.IsPathRooted(windowsDir))
+                throw new DirectoryNotFoundException("Unable to locate the Windows directory.");
+
+            return windowsDir;
+        }
+
+        private static string GetPowerShellPath()
+        {
+            string windowsDir = GetWindowsDirectory();
             string systemDir = (Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess)
                 ? "Sysnative"
                 : "System32";
             string fullPath = Path.Combine(windowsDir, systemDir, "WindowsPowerShell", "v1.0", "powershell.exe");
-            return File.Exists(fullPath) ? fullPath : "powershell.exe";
+            if (!File.Exists(fullPath))
+                throw new FileNotFoundException($"Windows PowerShell executable not found: {fullPath}", fullPath);
+
+            return fullPath;
         }
 
         private static void RunPowerShell(string command)
         {
+            string encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+
             ProcessStartInfo psi = new ProcessStartInfo
             {
                 FileName = GetPowerShellPath(),
                 // App manifest already enforces requireAdministrator; no runas verb needed
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -NonInteractive -Command \"{command}\"",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -NonInteractive -EncodedCommand {encodedCommand}",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
 
+            var outputLock = new object();
             var stdout = new StringBuilder();
+            var stderr = new StringBuilder();
+
             using (Process process = Process.Start(psi))
             {
                 if (process == null)
@@ -188,16 +225,39 @@ namespace fmrkbremove
                 process.OutputDataReceived += (s, e) =>
                 {
                     if (e.Data != null)
-                        stdout.AppendLine(e.Data);
+                    {
+                        lock (outputLock)
+                        {
+                            stdout.AppendLine(e.Data);
+                        }
+                    }
                 };
-                process.BeginOutputReadLine();
+                process.ErrorDataReceived += (s, e) =>
+                {
+                    if (e.Data != null)
+                    {
+                        lock (outputLock)
+                        {
+                            stderr.AppendLine(e.Data);
+                        }
+                    }
+                };
 
-                string stderr = process.StandardError.ReadToEnd();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
                 process.WaitForExit();
 
                 if (process.ExitCode != 0)
                 {
-                    string details = !string.IsNullOrWhiteSpace(stderr) ? stderr.Trim() : stdout.ToString().Trim();
+                    string errText;
+                    string outText;
+                    lock (outputLock)
+                    {
+                        errText = stderr.ToString().Trim();
+                        outText = stdout.ToString().Trim();
+                    }
+
+                    string details = !string.IsNullOrEmpty(errText) ? errText : outText;
                     string suffix = string.IsNullOrEmpty(details) ? string.Empty : $": {details}";
                     throw new InvalidOperationException($"PowerShell exited with code {process.ExitCode}{suffix}");
                 }
@@ -217,7 +277,7 @@ namespace fmrkbremove
 
             try
             {
-                string systemAppsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SystemApps");
+                string systemAppsDir = Path.Combine(GetWindowsDirectory(), "SystemApps");
                 string[] manifestPaths =
                 {
                     Path.Combine(systemAppsDir, @"MicrosoftWindows.Client.CBS_cw5n1h2txyewy\appxmanifest.xml"),
@@ -237,25 +297,25 @@ namespace fmrkbremove
                     }
                 });
 
-                if (IsDisposed)
+                if (IsDisposed || Disposing)
                     return;
 
                 lblStatus.Text = "✅ Repair completed. Restart PC.";
                 lblStatus.ForeColor = Color.Green;
-                MessageBox.Show("All repair commands completed successfully!", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "All repair commands completed successfully!", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
-                if (IsDisposed)
+                if (IsDisposed || Disposing)
                     return;
 
                 lblStatus.Text = "❌ Repair failed.";
                 lblStatus.ForeColor = Color.Red;
-                MessageBox.Show("An error occurred: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "An error occurred: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
             {
-                if (!IsDisposed)
+                if (!IsDisposed && !Disposing)
                 {
                     btnFix.Enabled = true;
                     btnFix.Text = "Fix";
