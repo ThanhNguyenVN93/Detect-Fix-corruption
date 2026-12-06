@@ -20,7 +20,7 @@ The tool executes the following Microsoft-recommended fix (via PowerShell) to re
 📋 Prerequisites
 Operating System: Windows 11 version 24H2 (Build 26100) or higher.
 
-Runtime: .NET Framework 4.6 (Pre-installed on most Windows 11 systems).
+Runtime: .NET Framework 4.8 (Pre-installed on most Windows 11 systems).
 
 Privileges: Must be run as Administrator.
 
